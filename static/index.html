@@ -44,6 +44,8 @@ body.has-banner .app{height:calc(100dvh - 32px)}
 .nav .count{margin-left:auto;font-size:12px;color:var(--ink-3);font-weight:500}
 .account{margin-top:auto;border-top:1px solid var(--line);padding-top:14px;font-size:13px;color:var(--ink-2);display:flex;flex-direction:column;gap:8px}
 .account .id{display:flex;align-items:center;gap:6px}
+.version{margin-top:6px;font-size:11px;color:var(--ink-3)}
+.version code{font-family:ui-monospace,Consolas,monospace}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ink-3);display:inline-block}
 .dot.on{background:var(--ok)}
 .btn{border:1px solid var(--line-2);background:#fff;border-radius:10px;padding:8px 12px;font-weight:600;font-size:14px}
@@ -212,6 +214,7 @@ textarea.input{min-height:80px;resize:vertical}
       <button data-view="memory">🧠 기억과 약속 <span class="count" id="memCount"></span></button>
     </nav>
     <div class="account" id="account"></div>
+    <div class="version" id="version"></div>
   </aside>
   <div class="scrim" id="scrim"></div>
 
@@ -657,8 +660,19 @@ $("#deleteAll").onclick = async () => {
   await api("/api/data", {method: "DELETE"}); location.reload();
 };
 
+// ── 배포 버전 표시 ── /version 의 커밋 SHA 앞 7자리 (실패해도 화면은 그대로 쓴다)
+async function showVersion() {
+  try {
+    const v = await (await fetch("/version")).json();
+    const sha = String(v.commit || "");
+    $("#version").innerHTML = `배포 버전 <code>${esc(/^[0-9a-f]{7,}$/i.test(sha) ? sha.slice(0, 7) : (sha || "알 수 없음"))}</code>`;
+    $("#version").title = v.revision || "";
+  } catch (err) { console.error(err); }
+}
+
 // ── 시작 ─────────────────────────────────────────────────────
 (async () => {
+  showVersion();
   cfg = await (await fetch("/api/config")).json();
   options = cfg.options;
   if (!cfg.show_turn_panel) { $("#app").classList.add("no-panel"); $("#panel").hidden = true; }
