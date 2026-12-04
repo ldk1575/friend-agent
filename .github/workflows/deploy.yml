@@ -46,7 +46,7 @@ jobs:
         run: echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
 
       - name: 배포 결과 알림
-        if: always()
+        if: always() && vars.ENV == 'staging'
         env:
           WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
           RESULT: ${{ job.status }}
