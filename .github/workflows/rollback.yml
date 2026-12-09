@@ -1,0 +1,45 @@
+# 원클릭 롤백: Actions 탭 > rollback > Run workflow 에 되돌아갈 리비전 이름을 넣는다.
+# production 환경을 쓰므로 승인을 거친다. 인증 방식과 변수는 deploy.yml 과 같다.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "되돌아갈 리비전 이름 (deploy 로그의 '전환 전 리비전')"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SERVICE: ${{ vars.SERVICE }}
+      REV: ${{ inputs.revision }}
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # Cloud Run 은 롤백할 때 리비전이 준비됐는지 확인하지 않으므로, 태그를 붙여 먼저 묻는다
+      - name: 되돌아갈 리비전 확인
+        run: |
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --update-tags "rollback=$REV"
+          URL=$(gcloud run services describe "$SERVICE" --region us-central1 --format json | jq -r '.status.traffic[] | select(.tag=="rollback") | .url')
+          curl -fsS --retry 5 --retry-delay 6 --retry-all-errors --max-time 10 "$URL/health"
+
+      - name: 트래픽 100% 옮기기
+        run: gcloud run services update-traffic "$SERVICE" --region us-central1 --to-revisions "$REV=100"
+
+      - name: 서비스 주소의 /version
+        run: |
+          URL=$(gcloud run services describe "$SERVICE" --region us-central1 --format 'value(status.url)')
+          curl -fsS --max-time 20 "$URL/version"

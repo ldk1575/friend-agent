@@ -66,7 +66,40 @@ jobs:
           env_vars: |
             COMMIT_SHA=${{ env.COMMIT }}
             ENV=${{ vars.ENV }}
-          flags: --service-account=${{ vars.RUNTIME_SA }}
+          # production(main)만 새 리비전을 트래픽 0%로 올리고 green 태그를 붙인다. staging 은 지금처럼 바로 100%
+          no_traffic: ${{ github.ref_name == 'main' }}
+          tag: ${{ github.ref_name == 'main' && 'green' || '' }}
+          flags: --service-account=${{ vars.RUNTIME_SA }} --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
+
+      # 스테이지 2: 전환 전 스모크 테스트. 태그 URL 로 새 리비전만 확인한다
+      - name: 스모크 테스트 (태그 URL)
+        if: github.ref_name == 'main'
+        env:
+          SERVICE: ${{ vars.SERVICE }}
+        run: |
+          URL=$(gcloud run services describe "$SERVICE" --region us-central1 --format json | jq -r '.status.traffic[] | select(.tag=="green") | .url')
+          [ -n "$URL" ] || { echo "green 태그 URL 을 찾지 못했다"; exit 1; }
+          echo "확인 대상 $URL · 기대하는 커밋 $COMMIT"
+          # 6초 간격으로 최대 10번. 첫 요청은 콜드 스타트로 늦을 수 있다
+          for i in $(seq 1 10); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL/health")
+            GOT=$(curl -fs --max-time 10 "$URL/version" | jq -r '.commit' 2>/dev/null)
+            echo "$i번째: /health $HEALTH · /version commit ${GOT:-없음}"
+            if [ "$HEALTH" = "200" ] && [ "$GOT" = "$COMMIT" ]; then echo "스모크 테스트 통과"; exit 0; fi
+            sleep 6
+          done
+          echo "스모크 테스트 실패: 전환하지 않는다"
+          exit 1
+
+      # 스테이지 3: 통과하면 확인한 그 리비전으로 100%. 앞 단계가 실패하면 실행되지 않는다
+      - name: 전환 (green 100%)
+        if: github.ref_name == 'main'
+        env:
+          SERVICE: ${{ vars.SERVICE }}
+        run: |
+          BEFORE=$(gcloud run services describe "$SERVICE" --region us-central1 --format json | jq -r '.status.traffic | map(select(.percent > 0)) | max_by(.percent) | .revisionName')
+          echo "전환 전 리비전 $BEFORE (롤백할 때 이 이름을 넣는다)"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --to-tags green=100
 
       - name: 배포 결과
         run: |
