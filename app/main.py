@@ -84,7 +84,6 @@ def health():
 
 @app.get("/version")
 def version():
-    raise RuntimeError("실습: 일부러 고장 낸 /version")
     return {"commit": settings.commit, "revision": settings.revision, "env": settings.env,
             "llm": settings.provider, "model": settings.model, "storage": settings.storage, "auth": settings.auth,
             "banner": os.environ.get("BANNER", "")}
