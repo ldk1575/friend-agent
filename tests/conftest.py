@@ -4,5 +4,9 @@
 """
 import os
 
-os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none"})
+os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none",
+                   # .env 에 Langfuse 키가 있어도 테스트는 기록을 보내지 않는다
+                   "LANGFUSE_PUBLIC_KEY": "", "LANGFUSE_SECRET_KEY": "",
+                   # .env 에 OCR_ENABLED 가 있어도 테스트는 기본값(꺼짐)으로 돈다
+                   "OCR_ENABLED": ""})
 os.environ.setdefault("ENV", "test")

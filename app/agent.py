@@ -12,7 +12,7 @@
 """
 from datetime import timedelta
 
-from app import memory, when
+from app import memory, tracing, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -36,6 +36,18 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
 
 
 def run_turn(message, uid, llm, store, show_panel):
+    """한 턴을 Langfuse 트레이스 chat-turn 하나로 감싼다. 중간에 끊겨도(오류, 연결 종료) 트레이스는 닫는다."""
+    trace = tracing.start_trace("chat-turn", input=message)
+    try:
+        yield from _turn(message, uid, llm, store, show_panel, trace)
+    except Exception as error:
+        trace.update(level="ERROR", status_message=type(error).__name__)
+        raise
+    finally:
+        trace.end()
+
+
+def _turn(message, uid, llm, store, show_panel, trace):
     settings = store.get_settings(uid)
     character = store.get_character(uid) or DEFAULT_CHARACTER
     now = when.now_in(settings["timezone"])
@@ -44,7 +56,9 @@ def run_turn(message, uid, llm, store, show_panel):
     store.add_message(uid, "user", message)
 
     # ① 위기 표현
-    if is_crisis(message):
+    crisis = is_crisis(message)
+    trace.start_observation(name="safety", input=message, output={"crisis": crisis}).end()
+    if crisis:
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
         if show_panel:
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
@@ -52,11 +66,18 @@ def run_turn(message, uid, llm, store, show_panel):
         yield {"type": "delta", "text": CRISIS_REPLY}
         saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
         log("WARNING", "위기 표현 안전 응답")
+        trace.update(output=CRISIS_REPLY)
         yield {"type": "done", "message_id": saved["id"]}
         return
 
-    # ② 도구 선택
-    choice = choose(message, history, now, settings["location"], llm)
+    # ② 도구 선택. 모델이 고르면 그 호출의 모델, 입력, 출력, 토큰 수가 이 generation 에 들어간다.
+    gen = trace.start_observation(name="choose-tools", as_type="generation", model=tracing.model_name(llm), input=message)
+    try:
+        choice = choose(message, history, now, settings["location"], tracing.TracedLLM(llm, trace, "choose-tools", gen=gen))
+        gen.update(metadata={"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
+                             "decided_by": choice.decided_by, "action": choice.action, "guards": choice.guards})
+    finally:
+        gen.end()
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -65,7 +86,15 @@ def run_turn(message, uid, llm, store, show_panel):
 
     # ③ 도구 실행
     ctx = Context(store, uid, settings["location"], settings["timezone"])
-    results = [run_tool(t["name"], t["args"], ctx) for t in choice.tools]
+    results = []
+    for t in choice.tools:
+        span = trace.start_observation(name=f"tool:{t['name']}", input=t["args"])
+        try:
+            r = run_tool(t["name"], t["args"], ctx)
+            span.update(output=r.summary, metadata={"ok": r.ok}, **({} if r.ok else {"level": "WARNING"}))
+        finally:
+            span.end()
+        results.append(r)
     for r in results:
         if show_panel:
             yield {"type": "tool", "name": r.name, "label": TOOLS[r.name]["label"], "ok": r.ok,
@@ -80,17 +109,30 @@ def run_turn(message, uid, llm, store, show_panel):
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
     reply = ""
-    for chunk in llm.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
-        reply += chunk
-        yield {"type": "delta", "text": chunk}
+    gen = trace.start_observation(name="reply", as_type="generation", model=tracing.model_name(llm))
+    try:
+        traced = tracing.TracedLLM(llm, trace, "reply", gen=gen)
+        for chunk in traced.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
+            reply += chunk
+            yield {"type": "delta", "text": chunk}
+    finally:
+        gen.end()
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
     saved = store.add_message(uid, "assistant", reply, meta)
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
-    changes = memory.update_memories(store, uid, message, reply, now, llm)
-    memory.maybe_summarize(store, uid, llm)
+    gen = trace.start_observation(name="memory-update", as_type="generation", model=tracing.model_name(llm))
+    try:
+        changes = memory.update_memories(store, uid, message, reply, now,
+                                         tracing.TracedLLM(llm, trace, "memory-update", gen=gen))
+        gen.update(metadata={key: len(value) for key, value in changes.items()})
+    finally:
+        gen.end()
+    # 요약할 때만 모델을 부르므로, 부를 때만 memory-summary 가 생긴다
+    memory.maybe_summarize(store, uid, tracing.TracedLLM(llm, trace, "memory-summary"))
+    trace.update(output=reply)
     yield {"type": "memory", "added": [m["text"] for m in changes["added"]],
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
     yield {"type": "done", "message_id": saved["id"]}
@@ -118,8 +160,14 @@ def greet(uid, llm, store):
     if not last:
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
-    text = llm.complete_text([{"role": "system", "content": system},
-                              {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
+    # 먼저 말을 걸 때만 트레이스 greeting 을 남긴다. 모델 호출 하나라 트레이스 자체가 generation 이다.
+    trace = tracing.start_trace("greeting", as_type="generation", model=tracing.model_name(llm))
+    try:
+        text = tracing.TracedLLM(llm, None, "greeting", gen=trace).complete_text(
+            [{"role": "system", "content": system}, {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
+        trace.update(metadata={"reminders": len(due), "first_meeting": not last})
+    finally:
+        trace.end()
     saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
     log("INFO", "먼저 말 걸기", reminders=len(due))
     return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due]}
