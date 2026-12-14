@@ -7,16 +7,18 @@
 - /api/chat: 메시지 한 턴. 결과를 이벤트(JSON 한 줄씩)로 스트리밍한다
 - /api/greeting: 앱을 열 때 먼저 말 걸기
 - /api/ocr: 사진 속 글자 읽기(OCR_ENABLED=true 일 때)
+- /api/feedback, /api/report: 답에 대한 좋아요, 별로예요, 신고(Langfuse 점수로 보낸다)
 - /api/memories, /api/reminders, /api/data: 기억, 약속, 내 데이터 관리
 """
 import html
 import json
 import os
 import time
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import agent, ocr, tracing, when
 from app.auth import Auth, User
@@ -66,9 +68,17 @@ class SettingsRequest(BaseModel):
     timezone: str | None = None
 
 
+MessageId = Annotated[int, Field(gt=0, lt=2**63)]  # DB 의 bigint 범위. 벗어난 번호는 저장소까지 가지 않고 422
+
+
 class ReportRequest(BaseModel):
-    message_id: int
-    reason: str = ""
+    message_id: MessageId
+    reason: str = Field("", max_length=2000)
+
+
+class FeedbackRequest(BaseModel):
+    message_id: MessageId
+    liked: bool  # 좋아요 True, 별로예요 False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -195,11 +205,38 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+def own_reply(user, message_id):
+    """로그인한 사용자가 받은 답 메시지만 돌려준다. 남의 메시지, 없는 번호, 내가 보낸 메시지는 모두 404 다.
+    (남의 메시지인지 없는 번호인지 구분해 알려 주지 않는다)"""
+    m = store.get_message(user.id, message_id)
+    if not m or m["role"] != "assistant":
+        raise HTTPException(404, "메시지를 찾을 수 없습니다")
+    return m
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    """좋아요, 별로예요를 그 답의 트레이스에 Langfuse 점수 user-feedback(1 또는 0)으로 붙인다."""
+    m = own_reply(user, req.message_id)
+    try:
+        scored = tracing.score(m["meta"].get("trace_id"), "user-feedback", req.liked)
+    finally:
+        tracing.flush()  # 응답을 닫기 전에 점수를 보낸다
+    log("INFO", "답변 반응", message_id=req.message_id, liked=req.liked, scored=scored)
+    return {"ok": True, "scored": scored}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
-    return {"ok": True}
+    """신고를 그 답의 트레이스에 Langfuse 점수 report(1)로 붙인다. 사유는 점수의 comment 로 보낸다."""
+    m = own_reply(user, req.message_id)
+    try:
+        scored = tracing.score(m["meta"].get("trace_id"), "report", True, comment=req.reason.strip())
+    finally:
+        tracing.flush()
+    # 로그에는 사유 원문을 남기지 않는다. 길이만 남긴다.
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason), scored=scored)
+    return {"ok": True, "scored": scored}
 
 
 # ── 기억, 약속, 내 데이터 ───────────────────────────────────────────

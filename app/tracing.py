@@ -14,6 +14,8 @@
 - 트레이스 속성(user_id, session_id, version, metadata, tags)은 propagate_attributes 로 붙인다.
   다만 한 턴 전체를 with 로 감싸지 않고, 관찰 단위를 하나 만들 때마다 그 순간만 감싼다(아래 이유와 같다).
   environment 는 클라이언트를 만들 때 ENV 로 정한다.
+- 사용자 반응은 점수로 보낸다(create_score). user-feedback 은 좋아요 1, 별로예요 0, report 는 신고 1. 모두 BOOLEAN.
+  어느 트레이스에 붙일지는 답 메시지의 meta 에 저장해 둔 트레이스 ID 로 찾는다.
 - '지금 기록 중인 단위'를 자동으로 잇는 방식(@observe, start_as_current_observation)은 쓰지 않는다.
   /api/chat 은 스트리밍이라 한 턴이 여러 스레드에 나뉘어 실행되는데, 그 방식은 부모 정보를 스레드별로 들고 있어서
   단위가 엉뚱한 부모에 붙거나 닫히지 않을 수 있다. 그래서 부모 객체에서 직접 만들고(start_observation) 직접 닫는다(end).
@@ -24,6 +26,7 @@
 - https://langfuse.com/docs/observability/features/masking
 - https://langfuse.com/docs/observability/features/token-and-cost-tracking
 - https://langfuse.com/docs/observability/features/environments
+- https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk
 """
 import os
 import re
@@ -106,6 +109,10 @@ class _Node:
         self._obs = obs
         self._attrs = attrs  # 같은 트레이스의 단위들이 같은 dict 를 나눠 쓴다
 
+    @property
+    def trace_id(self):
+        return self._obs.trace_id
+
     def start_observation(self, **fields):
         with _propagate(self._attrs):
             return _Node(self._obs.start_observation(**fields), self._attrs)
@@ -129,6 +136,8 @@ class _Node:
 
 class _Nothing:
     """계측이 꺼졌을 때 쓰는 대역. 관찰 단위와 같은 메서드를 갖고 아무것도 하지 않는다."""
+
+    trace_id = None
 
     def start_observation(self, **kwargs):
         return self
@@ -169,6 +178,30 @@ def flush():
         _client.flush()
     except Exception as error:  # 기록을 못 보내도 사용자 응답은 막지 않는다
         log("WARNING", "Langfuse 기록 전송 실패", error=type(error).__name__)
+
+
+def trace_meta(trace):
+    """답 메시지의 meta 에 넣을 트레이스 ID. 나중에 좋아요, 별로예요, 신고를 이 트레이스의 점수로 붙이는 데 쓴다.
+    계측이 꺼져 있으면 아무것도 넣지 않는다."""
+    return {"trace_id": trace.trace_id} if trace.trace_id else {}
+
+
+def score(trace_id, name, value, comment=None):
+    """트레이스에 BOOLEAN 점수(1 또는 0)를 붙인다. 보낼 목록에 넣었으면 True(실제 전송은 flush 가 한다).
+
+    계측이 꺼져 있거나 그 메시지에 트레이스 ID 가 없으면(계측 전에 만든 답) 건너뛰고 False 를 돌려준다.
+    같은 트레이스의 같은 이름 점수는 같은 score_id 로 보내, 다시 누르면 새로 쌓이지 않고 덮어쓴다.
+    comment 는 사용자가 쓴 글이라 보내기 전에 전화번호, 이메일, 카드 번호를 가린다.
+    """
+    if _client is None or not trace_id:
+        return False
+    try:
+        _client.create_score(name=name, value=1 if value else 0, data_type="BOOLEAN", trace_id=trace_id,
+                             score_id=f"{trace_id}-{name}", comment=mask_text(comment)[:500] if comment else None)
+        return True
+    except Exception as error:  # 점수를 못 보내도 사용자 응답은 막지 않는다
+        log("WARNING", "Langfuse 점수 전송 실패", error=type(error).__name__)
+        return False
 
 
 def model_name(llm):
