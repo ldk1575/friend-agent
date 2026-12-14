@@ -11,6 +11,9 @@
 - 원문은 남기되, 보내기 전에 전화번호, 이메일, 카드 번호를 가린다(mask).
 - Langfuse 에는 이 파일이 만든 관찰 단위만 보낸다. 라이브러리가 스스로 만드는 OpenTelemetry 기록은
   보내지 않는다(should_export_span=is_langfuse_span).
+- 트레이스 속성(user_id, session_id, version, metadata, tags)은 propagate_attributes 로 붙인다.
+  다만 한 턴 전체를 with 로 감싸지 않고, 관찰 단위를 하나 만들 때마다 그 순간만 감싼다(아래 이유와 같다).
+  environment 는 클라이언트를 만들 때 ENV 로 정한다.
 - '지금 기록 중인 단위'를 자동으로 잇는 방식(@observe, start_as_current_observation)은 쓰지 않는다.
   /api/chat 은 스트리밍이라 한 턴이 여러 스레드에 나뉘어 실행되는데, 그 방식은 부모 정보를 스레드별로 들고 있어서
   단위가 엉뚱한 부모에 붙거나 닫히지 않을 수 있다. 그래서 부모 객체에서 직접 만들고(start_observation) 직접 닫는다(end).
@@ -20,14 +23,19 @@
 - https://langfuse.com/docs/observability/sdk/python/advanced-usage
 - https://langfuse.com/docs/observability/features/masking
 - https://langfuse.com/docs/observability/features/token-and-cost-tracking
+- https://langfuse.com/docs/observability/features/environments
 """
 import os
 import re
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from app.logs import log
 
+KST = ZoneInfo("Asia/Seoul")
+
 _client = None
+_base = {"version": "local", "commit": "local"}  # 모든 트레이스에 붙일 배포 정보. setup() 이 채운다
 
 # 가릴 패턴. 카드 번호(15~16자리)를 전화번호보다 먼저 가린다.
 MASKS = [
@@ -64,10 +72,59 @@ def setup():
     from langfuse import Langfuse
     from langfuse.span_filter import is_langfuse_span
 
+    # 배포 정보. Cloud Run 은 리비전 이름을 K_REVISION 에 넣어 준다. 배포 워크플로가 커밋을 COMMIT_SHA 에 넣는다.
+    _base.update(version=os.environ.get("K_REVISION", "").strip() or "local",
+                 commit=os.environ.get("COMMIT_SHA", "").strip()[:40] or "local")
+    # Langfuse 환경 이름 규칙: 소문자, 숫자, -, _ 만 쓰고 40자 이하
+    environment = re.sub(r"[^a-z0-9_-]", "-", os.environ.get("ENV", "").strip().lower())[:40] or "local"
     # 주소는 LANGFUSE_BASE_URL 환경변수에서 읽는다(키 두 개도 환경변수에서 읽는다).
-    _client = Langfuse(mask=mask, should_export_span=is_langfuse_span)
-    log("INFO", "Langfuse 계측을 켭니다.")
+    _client = Langfuse(mask=mask, should_export_span=is_langfuse_span, environment=environment)
+    log("INFO", "Langfuse 계측을 켭니다.", environment=environment, version=_base["version"])
     return _client
+
+
+def session_id(uid, now=None):
+    """대화방이 따로 없고 대화가 이어지므로, 한국 날짜 하루치를 세션 하나로 본다."""
+    now = now or datetime.now(timezone.utc)
+    return f"{uid}-{now.astimezone(KST):%Y-%m-%d}"
+
+
+def _propagate(attrs):
+    from langfuse import propagate_attributes
+
+    return propagate_attributes(**attrs)
+
+
+class _Node:
+    """관찰 단위 하나와 그 트레이스의 속성 묶음. 자식을 만들 때마다 그 순간만 propagate_attributes 로 감싸 속성을 붙인다.
+
+    한 턴 전체를 with 로 감싸지 않는 이유: /api/chat 은 스트리밍이라 한 턴이 여러 스레드에 나뉘어 실행되고,
+    propagate_attributes 가 걸어 둔 속성은 그 스레드의 '지금 흐름'에만 있어서 다음 조각에서 사라질 수 있다.
+    """
+
+    def __init__(self, obs, attrs):
+        self._obs = obs
+        self._attrs = attrs  # 같은 트레이스의 단위들이 같은 dict 를 나눠 쓴다
+
+    def start_observation(self, **fields):
+        with _propagate(self._attrs):
+            return _Node(self._obs.start_observation(**fields), self._attrs)
+
+    def update(self, **fields):
+        self._obs.update(**fields)
+        return self
+
+    def end(self, **kwargs):
+        self._obs.end(**kwargs)
+        return self
+
+    def set_trace(self, tags=None, metadata=None):
+        """턴 중간에 알게 된 트레이스 속성을 더한다. 이 뒤에 만드는 관찰 단위부터 붙는다."""
+        if tags:
+            self._attrs["tags"] = sorted(set(self._attrs.get("tags", [])) | set(tags))
+        if metadata:
+            self._attrs["metadata"] = {**self._attrs.get("metadata", {}), **metadata}
+        return self
 
 
 class _Nothing:
@@ -82,15 +139,26 @@ class _Nothing:
     def end(self, **kwargs):
         return self
 
+    def set_trace(self, tags=None, metadata=None):
+        return self
+
 
 NOTHING = _Nothing()
 
 
-def start_trace(name, as_type="span", **fields):
-    """트레이스(맨 위 관찰 단위)를 연다. 연 쪽이 end() 로 닫는다."""
+def start_trace(name, as_type="span", user_id=None, **fields):
+    """트레이스(맨 위 관찰 단위)를 연다. 연 쪽이 end() 로 닫는다.
+
+    user_id 는 서버가 로그인으로 확인한 사용자 ID 만 넘긴다(이메일은 넣지 않는다).
+    """
     if _client is None:
         return NOTHING
-    return _client.start_observation(name=name, as_type=as_type, **fields)
+    attrs = {"version": _base["version"], "metadata": {"commit": _base["commit"]}}
+    if user_id is not None:
+        attrs.update(user_id=str(user_id), session_id=session_id(user_id))
+    with _propagate(attrs):
+        obs = _client.start_observation(name=name, as_type=as_type, **fields)
+    return _Node(obs, attrs)
 
 
 def flush():

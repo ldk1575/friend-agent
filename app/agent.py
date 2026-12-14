@@ -37,7 +37,7 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
 
 def run_turn(message, uid, llm, store, show_panel):
     """한 턴을 Langfuse 트레이스 chat-turn 하나로 감싼다. 중간에 끊겨도(오류, 연결 종료) 트레이스는 닫는다."""
-    trace = tracing.start_trace("chat-turn", input=message)
+    trace = tracing.start_trace("chat-turn", user_id=uid, input=message)
     try:
         yield from _turn(message, uid, llm, store, show_panel, trace)
     except Exception as error:
@@ -57,6 +57,7 @@ def _turn(message, uid, llm, store, show_panel, trace):
 
     # ① 위기 표현
     crisis = is_crisis(message)
+    trace.set_trace(metadata={"safety": crisis}, tags=["안전 응답"] if crisis else None)
     trace.start_observation(name="safety", input=message, output={"crisis": crisis}).end()
     if crisis:
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
@@ -78,6 +79,9 @@ def _turn(message, uid, llm, store, show_panel, trace):
                              "decided_by": choice.decided_by, "action": choice.action, "guards": choice.guards})
     finally:
         gen.end()
+    # 고른 도구와 확신도를 트레이스 속성으로 더한다(이 뒤의 tool, reply, memory-update 에 붙는다)
+    names = [t["name"] for t in choice.tools]
+    trace.set_trace(tags=names, metadata={"tools": ",".join(names) or "none", "confidence": choice.confidence})
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -161,7 +165,7 @@ def greet(uid, llm, store):
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
     # 먼저 말을 걸 때만 트레이스 greeting 을 남긴다. 모델 호출 하나라 트레이스 자체가 generation 이다.
-    trace = tracing.start_trace("greeting", as_type="generation", model=tracing.model_name(llm))
+    trace = tracing.start_trace("greeting", as_type="generation", user_id=uid, model=tracing.model_name(llm))
     try:
         text = tracing.TracedLLM(llm, None, "greeting", gen=trace).complete_text(
             [{"role": "system", "content": system}, {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
