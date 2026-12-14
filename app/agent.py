@@ -12,7 +12,7 @@
 """
 from datetime import timedelta
 
-from app import memory, tracing, when
+from app import memory, prompts, tracing, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -73,11 +73,18 @@ def _turn(message, uid, llm, store, show_panel, trace):
         return
 
     # ② 도구 선택. 모델이 고르면 그 호출의 모델, 입력, 출력, 토큰 수가 이 generation 에 들어간다.
-    gen = trace.start_observation(name="choose-tools", as_type="generation", model=tracing.model_name(llm), input=message)
+    prompt = prompts.resolve_router(user_id=uid) if getattr(llm, "can_reason", False) else None
+    prompt_fields = {"prompt": prompt.prompt} if prompt is not None and prompt.prompt is not None else {}
+    if prompt is not None:
+        trace.set_trace(metadata=prompt.metadata)
+    gen = trace.start_observation(name="choose-tools", as_type="generation", model=tracing.model_name(llm),
+                                  input=message, **prompt_fields)
     try:
-        choice = choose(message, history, now, settings["location"], tracing.TracedLLM(llm, trace, "choose-tools", gen=gen))
+        choice = choose(message, history, now, settings["location"],
+                        tracing.TracedLLM(llm, trace, "choose-tools", gen=gen), prompt=prompt)
         gen.update(metadata={"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
-                             "decided_by": choice.decided_by, "action": choice.action, "guards": choice.guards})
+                             "decided_by": choice.decided_by, "action": choice.action, "guards": choice.guards,
+                             **(prompt.metadata if prompt is not None else {})})
     finally:
         gen.end()
     # 고른 도구와 확신도를 트레이스 속성으로 더한다(이 뒤의 tool, reply, memory-update 에 붙는다)
