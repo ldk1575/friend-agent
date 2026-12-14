@@ -14,6 +14,7 @@ class Obs:
     def __init__(self, name, as_type="span", **fields):
         self.name, self.as_type, self.fields = name, as_type, dict(fields)
         self.children, self.ended, self.trace_attrs = [], False, {}
+        self.trace_id = f"trace-of-{name}"
 
     def start_observation(self, *, name, as_type="span", **fields):
         child = Obs(name, as_type, **fields)
