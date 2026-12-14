@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app import agent, ocr, when
+from app import agent, ocr, tracing, when
 from app.auth import Auth, User
 from app.config import ROOT, load_settings
 from app.llm import make_llm
@@ -31,8 +31,11 @@ settings = load_settings()  # 꼭 필요한 값이 없으면 여기서 종료한
 llm = make_llm(settings)
 store = make_store(settings)
 current_user = Auth(settings)
+tracing.setup()  # Langfuse 키가 없으면 계측을 끄고 앱은 그대로 돈다
 
-app = FastAPI(title="AI 친구 에이전트")
+# FastAPI 가 스스로 만드는 OpenTelemetry 기록을 끈다. 켜 두면 Langfuse 관찰 단위가 그 요청 기록 아래에 붙어
+# Cloud Run 에서 트레이스가 빠지거나 엉뚱하게 묶인다.
+app = FastAPI(title="AI 친구 에이전트", telemetry={"tracing": False})
 
 # 시작 지연 스위치(배포 실습용). 포트는 바로 열지만 정한 시간 동안은 준비 중이라 모든 요청에 503을 돌려준다.
 # AI 서비스가 시작할 때 모델 설정이나 색인을 불러오느라 늦게 준비되는 상황을 흉내 낸다. 기본값 0(끔).
@@ -160,19 +163,26 @@ def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get
         raise HTTPException(400, "메시지가 비어 있습니다")
 
     def events():
+        turn = agent.run_turn(message, user.id, model, store, settings.show_turn_panel)
         try:
-            for event in agent.run_turn(message, user.id, model, store, settings.show_turn_panel):
+            for event in turn:
                 yield json.dumps(event, ensure_ascii=False, default=str) + "\n"
         except Exception as error:
             log("ERROR", "대화 처리 실패", error=type(error).__name__)
             yield json.dumps({"type": "error", "message": "답을 만들지 못했어요. 잠시 뒤 다시 보내 주세요."}, ensure_ascii=False) + "\n"
+        finally:
+            turn.close()      # 연결이 끊겨도 트레이스 chat-turn 을 닫고
+            tracing.flush()   # 응답을 닫기 전에 기록을 보낸다(Cloud Run 은 응답 뒤 CPU 를 거의 주지 않는다)
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
 
 
 @app.post("/api/greeting")
 def greeting(user: User = Depends(current_user), model=Depends(get_llm)):
-    return {"greeting": agent.greet(user.id, model, store)}
+    try:
+        return {"greeting": agent.greet(user.id, model, store)}
+    finally:
+        tracing.flush()  # 트레이스 greeting 을 응답 전에 보낸다
 
 
 @app.post("/api/ocr")
