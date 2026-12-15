@@ -21,6 +21,9 @@ class MemoryStore:
         self.lock = threading.Lock()
         self.ids = itertools.count(1)
         self.users = {}
+        # 원장과 주문은 사용자 데이터 묶음(users) 밖에 둔다. 내 데이터 전체 삭제(delete_all)가 지우지 않게 하기 위해서다.
+        self.ledger = []   # {id, user_id, delta, reason, ref, created_at}
+        self.orders = {}   # order_id → 주문
 
     def _user(self, uid):
         return self.users.setdefault(uid, {
@@ -112,4 +115,63 @@ class MemoryStore:
         return claimed
 
     def delete_all(self, uid):
-        self.users.pop(uid, None)
+        self.users.pop(uid, None)  # 원장과 주문은 남긴다(가입 무료 크레딧을 다시 받지 못하게)
+
+    # 크레딧 원장
+    def credit_balance(self, uid):
+        return sum(r["delta"] for r in self.ledger if r["user_id"] == uid)
+
+    def credit_history(self, uid, limit=10):
+        rows = [dict(r) for r in self.ledger if r["user_id"] == uid]
+        return list(reversed(rows))[:limit]
+
+    def add_credit(self, uid, delta, reason, ref):
+        """ref 가 이미 있으면 쌓지 않고 False(데이터베이스의 unique 와 같은 동작)."""
+        with self.lock:
+            return self._add_credit(uid, delta, reason, ref)
+
+    def _add_credit(self, uid, delta, reason, ref):
+        if any(r["ref"] == ref for r in self.ledger):
+            return False
+        self.ledger.append({"id": next(self.ids), "user_id": uid, "delta": delta, "reason": reason, "ref": ref,
+                            "created_at": utcnow()})
+        return True
+
+    def spend_credit(self, uid, amount, reason, ref):
+        """잔액 확인과 차감을 잠금 하나 안에서 한다. 차감했으면 남은 잔액, 모자라면 None."""
+        with self.lock:
+            balance = self.credit_balance(uid)
+            if balance < amount or not self._add_credit(uid, -amount, reason, ref):
+                return None
+            return balance - amount
+
+    # 결제 주문
+    def create_order(self, uid, order_id, product_id, amount, credits, idempotency_key):
+        order = {"order_id": order_id, "user_id": uid, "product_id": product_id, "amount": amount, "credits": credits,
+                 "status": "pending", "idempotency_key": idempotency_key, "payment_key": None, "approved_at": None,
+                 "failure_code": None, "created_at": utcnow()}
+        with self.lock:
+            self.orders[order_id] = order
+        return dict(order)
+
+    def get_order(self, order_id):
+        o = self.orders.get(order_id)
+        return dict(o) if o else None
+
+    def complete_order(self, order_id, payment_key, approved_at):
+        """대기 중인 주문만 완료로 바꾸고 원장에 order:<주문 번호> + 줄을 쌓는다. 이번에 바꿨으면 True."""
+        with self.lock:
+            o = self.orders.get(order_id)
+            if not o or o["status"] != "pending":
+                return False
+            o.update(status="done", payment_key=payment_key, approved_at=approved_at)
+            self._add_credit(o["user_id"], o["credits"], "purchase", f"order:{order_id}")
+            return True
+
+    def fail_order(self, uid, order_id, code):
+        with self.lock:
+            o = self.orders.get(order_id)
+            if not o or o["user_id"] != uid or o["status"] != "pending":
+                return False
+            o.update(status="failed", failure_code=code)
+            return True

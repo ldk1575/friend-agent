@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>결제 실패</title>
+<style>
+body{margin:0;background:#f5f3ef;color:#22201d;font:15px/1.6 Pretendard,-apple-system,system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+.card{background:#fff;border-radius:16px;box-shadow:0 8px 24px rgba(30,25,20,.08);padding:28px;width:min(440px,100%);text-align:center}
+h1{font-size:20px;margin:0 0 8px}
+.mute{color:#8f887d;font-size:13px}
+a.btn{display:inline-block;margin-top:16px;background:#f7585c;color:#fff;border-radius:10px;padding:10px 16px;font-weight:700;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>결제가 끝나지 않았어요</h1>
+  <div id="msg"></div>
+  <div class="mute" id="code"></div>
+  <div class="mute">크레딧은 그대로예요.</div>
+  <a class="btn" href="/">대화로 돌아가기</a>
+</div>
+<script type="module">
+// 실패 페이지: 주소의 code, message 를 보여 주고, orderId 가 있을 때만 서버에 알려 '대기' 주문을 '실패'로 바꾼다.
+// 사용자가 결제를 취소하면(PAY_PROCESS_CANCELED) 토스페이먼츠가 orderId 를 보내지 않으므로 주문은 그대로 둔다.
+const q = new URLSearchParams(location.search);
+document.getElementById("msg").textContent = q.get("message") || "결제를 진행하지 못했어요.";
+document.getElementById("code").textContent = q.get("code") ? `오류 코드: ${q.get("code")}` : "";
+const orderId = q.get("orderId");
+if (orderId) {
+  try {
+    const cfg = await (await fetch("/api/config")).json();
+    let t = null;
+    if (cfg.auth === "supabase") {
+      const {createClient} = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
+      t = (await createClient(cfg.supabase_url, cfg.supabase_publishable_key).auth.getSession()).data.session?.access_token;
+    }
+    await fetch(`/api/orders/${encodeURIComponent(orderId)}/fail`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json", ...(t ? {Authorization: `Bearer ${t}`} : {})},
+      body: JSON.stringify({code: q.get("code") || ""}),
+    });
+  } catch (err) { console.error(err); }
+}
+</script>
+</body>
+</html>
